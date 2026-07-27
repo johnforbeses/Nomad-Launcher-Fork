@@ -1,0 +1,105 @@
+name: Build my launchers (Helium + LibreWolf)
+
+# Manual, on-demand build of ONLY the two launchers this fork cares about.
+#
+# Why this exists: the upstream `release.yml` builds all nine launchers and is
+# wired to tag pushes + a GPG signing step this fork does not use. This workflow
+# is the fork's own path: click "Run workflow", get two verified .exe files.
+#
+# What you get:
+#   * Nomad-Helium.exe, Nomad-LibreWolf.exe
+#   * SHA256SUMS covering exactly those two
+#   * a build-provenance attestation, so the binaries are cryptographically
+#     tied to this repository + this commit (verify with `gh attestation verify`)
+#
+# Artifacts are downloadable from the run's summary page for 90 days.
+
+on:
+  workflow_dispatch:
+    inputs:
+      attest:
+        description: "Generate SLSA build-provenance attestation"
+        type: boolean
+        default: true
+
+permissions: {}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Build Helium + LibreWolf
+    runs-on: windows-latest
+    permissions:
+      contents: read # checkout
+      id-token: write # OIDC token for Sigstore signing of the attestation
+      attestations: write # persist the provenance attestation
+
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
+        with:
+          toolchain: stable
+
+      # No cargo cache, deliberately: a poisoned cache entry restored into a
+      # build could end up inside a shipped binary. Same reasoning as the
+      # upstream release workflow. A cold build is a few minutes; correctness
+      # is worth more.
+
+      - name: Build the two launchers
+        run: cargo build --release -p nomad-helium -p nomad-librewolf
+
+      - name: Write SHA256SUMS
+        shell: pwsh
+        run: |
+          $rel = "target\release"
+          $names = @("Nomad-Helium.exe", "Nomad-LibreWolf.exe")
+          $lines = foreach ($n in $names) {
+            $p = Join-Path $rel $n
+            if (-not (Test-Path $p)) { Write-Error "missing build output: $n"; exit 1 }
+            $h = (Get-FileHash $p -Algorithm SHA256).Hash.ToLower()
+            "$h  $n"
+          }
+          # LF endings so `sha256sum -c` accepts the file on any platform.
+          $text = ($lines -join "`n") + "`n"
+          [System.IO.File]::WriteAllText("$rel\SHA256SUMS", $text)
+          Get-Content "$rel\SHA256SUMS"
+
+      # Third-party licenses (7-Zip LGPL, Atkinson Hyperlegible OFL) must travel
+      # with the binaries.
+      - name: Stage third-party licenses
+        shell: pwsh
+        run: |
+          $lic = "target\release\licenses"
+          New-Item -ItemType Directory -Force -Path $lic | Out-Null
+          Copy-Item "LICENSE-MIT"                    "$lic\Nomad-LICENSE-MIT.txt"          -Force
+          Copy-Item "LICENSE-APACHE"                 "$lic\Nomad-LICENSE-APACHE.txt"       -Force
+          Copy-Item "core\payloads\fonts\OFL.txt"    "$lic\AtkinsonHyperlegible-OFL.txt"   -Force
+          Copy-Item "core\payloads\7zip\LICENSE.txt" "$lic\7-Zip-LICENSE.txt"              -Force
+          Copy-Item "TRADEMARKS.md"                  "$lic\TRADEMARKS.md"                  -Force
+
+      - name: Attest build provenance
+        if: inputs.attest
+        uses: actions/attest-build-provenance@0f67c3f4856b2e3261c31976d6725780e5e4c373 # v4.1.1
+        with:
+          subject-path: |
+            target/release/Nomad-Helium.exe
+            target/release/Nomad-LibreWolf.exe
+            target/release/SHA256SUMS
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: nomad-launchers-${{ github.sha }}
+          path: |
+            target/release/Nomad-Helium.exe
+            target/release/Nomad-LibreWolf.exe
+            target/release/SHA256SUMS
+            target/release/licenses/
+          if-no-files-found: error
+          retention-days: 90
